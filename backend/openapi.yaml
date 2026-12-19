@@ -1,0 +1,1928 @@
+openapi: 3.0.3
+info:
+  title: EventPass AI Backend API
+  version: 1.0.0
+  description: |
+    Multi-tenant REST API for EventPass AI (Laravel 13 + Sanctum + MariaDB).
+    All API endpoints are versioned under `/api/v1`.
+    Protected tenant-scoped routes require both `Authorization: Bearer <token>` and `X-Organization-Id: <id>`.
+servers:
+  - url: http://localhost:8000/api/v1
+    description: Local development server
+tags:
+  - name: Auth
+    description: User registration, Sanctum authentication, logout, and profile
+  - name: Organizations
+    description: Organization listing, creation, and management
+  - name: Memberships
+    description: Tenant-scoped organization memberships and role management
+  - name: Public
+    description: Unauthenticated public event catalog
+  - name: Events
+    description: Tenant-scoped event CRUD, filtering, and search
+  - name: RegistrationForms
+    description: Dynamic registration form schema management and public access
+  - name: Registrations
+    description: Public event registration and organizer registration management
+  - name: Participants
+    description: Tenant-scoped participant directory
+  - name: Tickets
+    description: Public QR ticket verification and organizer ticket management/revocation
+  - name: CheckIn
+    description: QR ticket scanning, validation, and entry history
+  - name: Gates
+    description: Event entry gates management
+  - name: Devices
+    description: Scanner devices management
+  - name: Analytics
+    description: Event attendance and capacity statistics
+  - name: AuditLogs
+    description: Security and administrative audit trail
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Sanctum
+      description: Bearer token issued by `/auth/register` or `/auth/login`
+    organizationId:
+      type: apiKey
+      in: header
+      name: X-Organization-Id
+      description: Active organization ID for multi-tenant isolation
+  parameters:
+    OrganizationHeader:
+      name: X-Organization-Id
+      in: header
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+      description: Active organization ID (must be active and match an active membership of the authenticated user)
+    PageParam:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: Page number for pagination
+  responses:
+    BadRequestError:
+      description: Missing/invalid `X-Organization-Id` header or invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    UnauthenticatedError:
+      description: Missing, invalid, or revoked Sanctum Bearer token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/UnauthenticatedResponse'
+    ForbiddenError:
+      description: Insufficient role permissions, foreign organization, or closed public event
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFoundError:
+      description: Resource not found or outside the active organization context
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ValidationError:
+      description: Request validation failed or business constraint rejected (capacity/duplicate)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationErrorResponse'
+    TooManyRequestsError:
+      description: Rate limit exceeded
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RateLimitResponse'
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [error]
+          example: error
+        message:
+          type: string
+          example: Access to this organization is denied.
+    UnauthenticatedResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          example: Unauthenticated.
+    RateLimitResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          example: Too Many Attempts.
+    ValidationErrorResponse:
+      type: object
+      required: [message]
+      properties:
+        status:
+          type: string
+          enum: [error]
+          nullable: true
+        message:
+          type: string
+          example: The given data was invalid.
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+    SuccessMessageResponse:
+      type: object
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+    PaginationLinks:
+      type: object
+      required: [first, last, prev, next]
+      properties:
+        first: { type: string, format: uri, nullable: true }
+        last: { type: string, format: uri, nullable: true }
+        prev: { type: string, format: uri, nullable: true }
+        next: { type: string, format: uri, nullable: true }
+    PaginationMetaLink:
+      type: object
+      required: [url, label, active]
+      properties:
+        url: { type: string, nullable: true }
+        label: { type: string }
+        active: { type: boolean }
+    PaginationMeta:
+      type: object
+      required: [current_page, from, last_page, links, path, per_page, to, total]
+      properties:
+        current_page: { type: integer }
+        from: { type: integer, nullable: true }
+        last_page: { type: integer }
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/PaginationMetaLink'
+        path: { type: string }
+        per_page: { type: integer }
+        to: { type: integer, nullable: true }
+        total: { type: integer }
+    User:
+      type: object
+      required: [id, name, email, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        created_at: { type: string, format: date-time, nullable: true }
+    Organization:
+      type: object
+      required: [id, name, slug, status, branding_settings, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        slug: { type: string }
+        status: { type: string, enum: [active, suspended, pending] }
+        branding_settings:
+          type: object
+          additionalProperties: true
+          nullable: true
+        role:
+          type: string
+          enum: [owner, admin, event_manager, checkin_staff, participant]
+          nullable: true
+        membership_status:
+          type: string
+          enum: [active, invited, suspended]
+          nullable: true
+        created_at: { type: string, format: date-time, nullable: true }
+    StoreOrganizationRequest:
+      type: object
+      required: [name, slug]
+      properties:
+        name: { type: string, maxLength: 255 }
+        slug: { type: string, maxLength: 255, pattern: '^[a-zA-Z0-9_-]+$' }
+        branding_settings:
+          type: object
+          additionalProperties: true
+          nullable: true
+    UpdateOrganizationRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 255 }
+        slug: { type: string, maxLength: 255, pattern: '^[a-zA-Z0-9_-]+$' }
+        branding_settings:
+          type: object
+          additionalProperties: true
+          nullable: true
+    Membership:
+      type: object
+      required: [id, user_id, role, status, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        user_id: { type: integer }
+        role: { type: string, enum: [owner, admin, event_manager, checkin_staff, participant] }
+        status: { type: string, enum: [active, invited, suspended] }
+        user: { $ref: '#/components/schemas/User' }
+        created_at: { type: string, format: date-time, nullable: true }
+        updated_at: { type: string, format: date-time, nullable: true }
+    StoreMembershipRequest:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string, format: email }
+        role: { type: string, enum: [admin, event_manager, checkin_staff, participant] }
+        status: { type: string, enum: [active, invited], default: active }
+    UpdateMembershipRequest:
+      type: object
+      properties:
+        role: { type: string, enum: [owner, admin, event_manager, checkin_staff, participant] }
+        status: { type: string, enum: [active, invited, suspended] }
+    Event:
+      type: object
+      required: [id, title, slug, description, start_at, end_at, capacity, status, visibility, created_at]
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        slug: { type: string }
+        description: { type: string, nullable: true }
+        start_at: { type: string, format: date-time, nullable: true }
+        end_at: { type: string, format: date-time, nullable: true }
+        capacity: { type: integer, nullable: true }
+        status: { type: string, enum: [draft, published, archived] }
+        visibility: { type: boolean }
+        registrations_count: { type: integer }
+        check_ins_count: { type: integer }
+        created_at: { type: string, format: date-time, nullable: true }
+    StoreEventRequest:
+      type: object
+      required: [title, start_at, end_at]
+      properties:
+        title: { type: string, maxLength: 255 }
+        description: { type: string, nullable: true }
+        start_at: { type: string, format: date-time }
+        end_at: { type: string, format: date-time }
+        capacity: { type: integer, minimum: 1, nullable: true }
+        status: { type: string, enum: [draft, published, archived], default: draft }
+        visibility: { type: boolean, default: true }
+    UpdateEventRequest:
+      type: object
+      properties:
+        title: { type: string, maxLength: 255 }
+        description: { type: string, nullable: true }
+        start_at: { type: string, format: date-time }
+        end_at: { type: string, format: date-time }
+        capacity: { type: integer, minimum: 1, nullable: true }
+        status: { type: string, enum: [draft, published, archived] }
+        visibility: { type: boolean }
+    PublicEvent:
+      type: object
+      required: [id, title, slug, description, start_at, end_at, status]
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        slug: { type: string }
+        description: { type: string, nullable: true }
+        start_at: { type: string, format: date-time, nullable: true }
+        end_at: { type: string, format: date-time, nullable: true }
+        capacity: { type: integer, nullable: true }
+        remaining_capacity: { type: integer, nullable: true }
+        status: { type: string, enum: [draft, published, archived] }
+    FormField:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string, maxLength: 100, pattern: '^[a-zA-Z0-9_-]+$' }
+        type:
+          type: string
+          enum: [text, textarea, string, email, integer, number, boolean, checkbox, select, radio, multiselect]
+        label: { type: string, maxLength: 255 }
+        required: { type: boolean }
+        min: { type: integer, minimum: 0 }
+        max: { type: integer, minimum: 1 }
+        options:
+          type: array
+          items:
+            type: string
+            maxLength: 255
+    FormSchema:
+      type: object
+      required: [fields]
+      properties:
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/FormField'
+    StoreRegistrationFormRequest:
+      type: object
+      required: [schema_json]
+      properties:
+        schema_json:
+          $ref: '#/components/schemas/FormSchema'
+    PublicRegistrationForm:
+      type: object
+      required: [id, event_id, schema_json, version, updated_at]
+      properties:
+        id: { type: integer }
+        event_id: { type: integer }
+        schema_json: { $ref: '#/components/schemas/FormSchema' }
+        version: { type: string }
+        updated_at: { type: string, format: date-time, nullable: true }
+    RegistrationFormModel:
+      type: object
+      required: [id, organization_id, event_id, schema_json, version, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        organization_id: { type: integer }
+        event_id: { type: integer }
+        schema_json: { $ref: '#/components/schemas/FormSchema' }
+        version: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    StoreRegistrationRequest:
+      type: object
+      required: [name, email]
+      properties:
+        name: { type: string, maxLength: 255 }
+        email: { type: string, format: email, maxLength: 255 }
+        phone: { type: string, maxLength: 50, nullable: true }
+        external_reference: { type: string, maxLength: 100, nullable: true }
+        answers:
+          type: object
+          additionalProperties: true
+          nullable: true
+    Registration:
+      type: object
+      required: [id, event_id, status, created_at]
+      properties:
+        id: { type: integer }
+        event_id: { type: integer }
+        status: { type: string, enum: [pending, confirmed, cancelled, attended] }
+        created_at: { type: string, format: date-time, nullable: true }
+    Participant:
+      type: object
+      required: [id, name, email, phone, external_reference, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+        external_reference: { type: string, nullable: true }
+        registrations_count: { type: integer }
+        created_at: { type: string, format: date-time, nullable: true }
+    PublicParticipant:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    OrganizerTicket:
+      type: object
+      required: [id, registration_id, status, issued_at, revoked_at]
+      properties:
+        id: { type: integer }
+        registration_id: { type: integer }
+        status: { type: string, enum: [valid, used, revoked] }
+        issued_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        participant:
+          allOf:
+            - $ref: '#/components/schemas/Participant'
+          nullable: true
+    OrganizerRegistration:
+      type: object
+      required: [id, event_id, status, created_at]
+      properties:
+        id: { type: integer }
+        event_id: { type: integer }
+        status: { type: string, enum: [pending, confirmed, cancelled, attended] }
+        participant: { $ref: '#/components/schemas/Participant' }
+        ticket: { $ref: '#/components/schemas/OrganizerTicket' }
+        created_at: { type: string, format: date-time, nullable: true }
+    PublicTicket:
+      type: object
+      required: [ticket_id, status, issued_at, revoked_at]
+      properties:
+        ticket_id: { type: integer }
+        status: { type: string, enum: [valid, used, revoked] }
+        issued_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        event:
+          allOf:
+            - $ref: '#/components/schemas/PublicEvent'
+          nullable: true
+        participant:
+          allOf:
+            - $ref: '#/components/schemas/PublicParticipant'
+          nullable: true
+    Gate:
+      type: object
+      required: [id, event_id, name, access_policy, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        event_id: { type: integer }
+        name: { type: string }
+        access_policy:
+          type: object
+          additionalProperties: true
+          nullable: true
+        devices_count: { type: integer }
+        created_at: { type: string, format: date-time, nullable: true }
+        updated_at: { type: string, format: date-time, nullable: true }
+    StoreGateRequest:
+      type: object
+      required: [event_id, name]
+      properties:
+        event_id: { type: integer, minimum: 1 }
+        name: { type: string, maxLength: 255 }
+        access_policy:
+          type: object
+          additionalProperties: true
+          nullable: true
+    UpdateGateRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 255 }
+        access_policy:
+          type: object
+          additionalProperties: true
+          nullable: true
+    ScannerDevice:
+      type: object
+      required: [id, gate_id, device_label, status, last_seen_at, created_at]
+      properties:
+        id: { type: integer }
+        gate_id: { type: integer, nullable: true }
+        device_label: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        last_seen_at: { type: string, format: date-time, nullable: true }
+        gate:
+          allOf:
+            - $ref: '#/components/schemas/Gate'
+          nullable: true
+        created_at: { type: string, format: date-time, nullable: true }
+    StoreScannerDeviceRequest:
+      type: object
+      required: [device_label]
+      properties:
+        gate_id: { type: integer, minimum: 1, nullable: true }
+        device_label: { type: string, maxLength: 255 }
+    UpdateScannerDeviceRequest:
+      type: object
+      properties:
+        gate_id: { type: integer, minimum: 1, nullable: true }
+        device_label: { type: string, maxLength: 255 }
+        status: { type: string, enum: [active, disabled] }
+    ScanCheckInRequest:
+      type: object
+      description: Either `token` or `token_hash` (both carrying the raw QR token string) must be provided.
+      properties:
+        token: { type: string }
+        token_hash: { type: string }
+        gate_id: { type: integer, minimum: 1, nullable: true }
+        device_id: { type: integer, minimum: 1, nullable: true }
+    CheckIn:
+      type: object
+      required: [id, event_id, ticket_id, gate_id, device_id, agent_id, scanned_at, result]
+      properties:
+        id: { type: integer }
+        event_id: { type: integer }
+        ticket_id: { type: integer }
+        gate_id: { type: integer, nullable: true }
+        device_id: { type: integer, nullable: true }
+        agent_id: { type: integer, nullable: true }
+        scanned_at: { type: string, format: date-time, nullable: true }
+        result: { type: boolean }
+        participant:
+          allOf:
+            - $ref: '#/components/schemas/PublicParticipant'
+          nullable: true
+        gate:
+          allOf:
+            - $ref: '#/components/schemas/Gate'
+          nullable: true
+        device:
+          allOf:
+            - $ref: '#/components/schemas/ScannerDevice'
+          nullable: true
+        agent:
+          type: object
+          nullable: true
+          properties:
+            id: { type: integer }
+            name: { type: string }
+    EventStats:
+      type: object
+      required:
+        - event_title
+        - total_registrations
+        - confirmed_registrations
+        - cancelled_registrations
+        - total_check_ins
+        - failed_check_ins
+        - attendance_rate
+        - capacity
+        - remaining_capacity
+      properties:
+        event_title: { type: string }
+        total_registrations: { type: integer }
+        confirmed_registrations: { type: integer }
+        cancelled_registrations: { type: integer }
+        total_check_ins: { type: integer }
+        failed_check_ins: { type: integer }
+        attendance_rate: { type: string, example: '75%' }
+        capacity: { type: integer, nullable: true }
+        remaining_capacity: { type: integer, nullable: true }
+    AuditLog:
+      type: object
+      required: [id, actor_id, action, target_type, target_id, metadata, created_at]
+      properties:
+        id: { type: integer }
+        actor_id: { type: integer, nullable: true }
+        actor:
+          type: object
+          nullable: true
+          properties:
+            id: { type: integer }
+            name: { type: string }
+        action: { type: string }
+        target_type: { type: string }
+        target_id: { type: integer, nullable: true }
+        metadata:
+          type: object
+          additionalProperties: true
+          nullable: true
+        created_at: { type: string, format: date-time, nullable: true }
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Register user and initial organization (Public, rate limit 5/min per IP)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, maxLength: 255 }
+                email: { type: string, format: email, maxLength: 255 }
+                password: { type: string, minLength: 8 }
+                account_purpose: { type: string, enum: [participant, organizer] }
+                organization_name: { type: string, maxLength: 255, description: Required for organizer accounts. }
+                organization_slug: { type: string, maxLength: 255, pattern: '^[a-zA-Z0-9_-]+$', description: Optional; generated from the organization name when omitted. }
+      responses:
+        '201':
+          description: Registration successful
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, access_token, token_type, user, organization]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  access_token: { type: string }
+                  token_type: { type: string, example: Bearer }
+                  user: { $ref: '#/components/schemas/User' }
+                  organization: { $ref: '#/components/schemas/Organization' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Login and receive Sanctum Bearer token (Public, rate limit 10/min per IP+email)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, access_token, token_type, user, organizations]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  access_token: { type: string }
+                  token_type: { type: string, example: Bearer }
+                  user: { $ref: '#/components/schemas/User' }
+                  organizations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Organization' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current access token (Authenticated)
+      responses:
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+  /user:
+    get:
+      tags: [Auth]
+      summary: Get current authenticated user and organizations (Authenticated)
+      responses:
+        '200':
+          description: Current profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, user, organizations]
+                properties:
+                  status: { type: string, example: success }
+                  user: { $ref: '#/components/schemas/User' }
+                  organizations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+  /organizations:
+    get:
+      tags: [Organizations]
+      summary: List active organizations for current user (Authenticated)
+      responses:
+        '200':
+          description: List of active organizations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+    post:
+      tags: [Organizations]
+      summary: Create a new organization and assign creator as owner (Authenticated)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreOrganizationRequest' }
+      responses:
+        '201':
+          description: Organization created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /organizations/{organization}:
+    get:
+      tags: [Organizations]
+      summary: View organization details (Active members only)
+      parameters:
+        - name: organization
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Organization details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+    put:
+      tags: [Organizations]
+      summary: Replace/update organization settings (`owner`, `admin`)
+      parameters:
+        - name: organization
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateOrganizationRequest' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Organizations]
+      summary: Partially update organization settings (`owner`, `admin`)
+      parameters:
+        - name: organization
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateOrganizationRequest' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Organizations]
+      summary: Delete organization (`owner` only)
+      parameters:
+        - name: organization
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+  /memberships:
+    get:
+      tags: [Memberships]
+      summary: List organization memberships (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: role
+          in: query
+          schema: { type: string, enum: [owner, admin, event_manager, checkin_staff, participant] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, invited, suspended] }
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated memberships
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Membership' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+    post:
+      tags: [Memberships]
+      summary: Add an existing user to the active organization (`owner`, `admin`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreMembershipRequest' }
+      responses:
+        '201':
+          description: Membership created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /memberships/{membership}:
+    put:
+      tags: [Memberships]
+      summary: Update membership role or status (`owner`, or `admin` for non-owners)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: membership
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMembershipRequest' }
+      responses:
+        '200':
+          description: Membership updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Memberships]
+      summary: Partially update membership role or status (`owner`, or `admin` for non-owners)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: membership
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMembershipRequest' }
+      responses:
+        '200':
+          description: Membership updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Memberships]
+      summary: Remove a membership (`owner`, or `admin` for non-owners)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: membership
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Membership removed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /public/events:
+    get:
+      tags: [Public]
+      security: []
+      summary: List published, visible, upcoming public events (Public, rate limit 60/min per IP)
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 12 }
+      responses:
+        '200':
+          description: Paginated public events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/PublicEvent' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /public/events/{event}:
+    get:
+      tags: [Public]
+      security: []
+      summary: Get public details of an open event (Public, rate limit 60/min per IP)
+      parameters:
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Public event details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/PublicEvent' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /events:
+    get:
+      tags: [Events]
+      summary: List organization events (All active members)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: status
+          in: query
+          schema: { type: string, enum: [draft, published, archived] }
+        - name: visibility
+          in: query
+          schema: { type: boolean }
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+      responses:
+        '200':
+          description: Paginated organization events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Event' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+    post:
+      tags: [Events]
+      summary: Create an event (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreEventRequest' }
+      responses:
+        '201':
+          description: Event created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /events/{event}:
+    get:
+      tags: [Events]
+      summary: Get event details (All active members)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Event details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+    put:
+      tags: [Events]
+      summary: Update an event (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateEventRequest' }
+      responses:
+        '200':
+          description: Event updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Events]
+      summary: Partially update an event (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateEventRequest' }
+      responses:
+        '200':
+          description: Event updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Events]
+      summary: Delete an event (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Event deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /events/{event}/form:
+    get:
+      tags: [RegistrationForms]
+      security: []
+      summary: Get public registration form schema (Public, rate limit 60/min per IP)
+      parameters:
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Public form schema
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicRegistrationForm' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+    post:
+      tags: [RegistrationForms]
+      summary: Create or update event registration form (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreRegistrationFormRequest' }
+      responses:
+        '201':
+          description: Form saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegistrationFormModel' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /events/{event}/form/manage:
+    get:
+      tags: [RegistrationForms]
+      summary: Get registration form schema for organizer (including draft/hidden events; all active members)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Organizer form schema (data is null if no form defined yet)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data:
+                    allOf:
+                      - $ref: '#/components/schemas/PublicRegistrationForm'
+                    nullable: true
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /events/{event}/register:
+    post:
+      tags: [Registrations]
+      security: []
+      summary: Public event registration and one-time QR ticket generation (Public, rate limit 15/min per IP+event)
+      parameters:
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreRegistrationRequest' }
+      responses:
+        '201':
+          description: Registration confirmed and raw ticket token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data:
+                    type: object
+                    required: [registration, ticket_token]
+                    properties:
+                      registration: { $ref: '#/components/schemas/Registration' }
+                      ticket_token: { type: string, minLength: 64, maxLength: 64 }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /events/{event}/registrations:
+    get:
+      tags: [Registrations]
+      summary: List event registrations (All active members)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending, confirmed, cancelled, attended] }
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated event registrations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/OrganizerRegistration' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /registrations/{registration}/cancel:
+    post:
+      tags: [Registrations]
+      summary: Cancel registration and revoke its valid ticket (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: registration
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Registration cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/OrganizerRegistration' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /participants:
+    get:
+      tags: [Participants]
+      summary: List organization participants (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated organization participants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Participant' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+  /participants/{participant}:
+    get:
+      tags: [Participants]
+      summary: View participant details (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: participant
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Participant details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Participant' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /tickets/{token}:
+    get:
+      tags: [Tickets]
+      security: []
+      summary: Verify public ticket status by raw QR token (Public, rate limit 60/min per IP)
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Public sanitized ticket view
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/PublicTicket' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /events/{event}/tickets:
+    get:
+      tags: [Tickets]
+      summary: List event tickets without token_hash (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [valid, used, revoked] }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated tickets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/OrganizerTicket' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /tickets/{ticket}/revoke:
+    post:
+      tags: [Tickets]
+      summary: Revoke a valid ticket (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: ticket
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Ticket revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/PublicTicket' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /events/{event}/check-in:
+    post:
+      tags: [CheckIn]
+      summary: Scan and validate QR ticket for check-in (rate limit 120/min per user; `owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScanCheckInRequest' }
+      responses:
+        '200':
+          description: Check-in granted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data:
+                    type: object
+                    required: [check_in, participant]
+                    properties:
+                      check_in: { $ref: '#/components/schemas/CheckIn' }
+                      participant:
+                        allOf:
+                          - $ref: '#/components/schemas/PublicParticipant'
+                        nullable: true
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequestsError' }
+  /events/{event}/check-ins:
+    get:
+      tags: [CheckIn]
+      summary: List check-in history for an event (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: result
+          in: query
+          schema: { type: boolean }
+        - name: gate_id
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated check-in history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/CheckIn' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /gates:
+    get:
+      tags: [Gates]
+      summary: List organization gates (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: event_id
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated gates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Gate' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+    post:
+      tags: [Gates]
+      summary: Create an event entry gate (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreGateRequest' }
+      responses:
+        '201':
+          description: Gate created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/Gate' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /gates/{gate}:
+    get:
+      tags: [Gates]
+      summary: View gate details (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: gate
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Gate details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/Gate' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+    put:
+      tags: [Gates]
+      summary: Update gate (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: gate
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateGateRequest' }
+      responses:
+        '200':
+          description: Gate updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/Gate' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Gates]
+      summary: Partially update gate (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: gate
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateGateRequest' }
+      responses:
+        '200':
+          description: Gate updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/Gate' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Gates]
+      summary: Delete gate (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: gate
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Gate deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /devices:
+    get:
+      tags: [Devices]
+      summary: List scanner devices (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: gate_id
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, disabled] }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 15 }
+      responses:
+        '200':
+          description: Paginated scanner devices
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ScannerDevice' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+    post:
+      tags: [Devices]
+      summary: Register a scanner device (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoreScannerDeviceRequest' }
+      responses:
+        '201':
+          description: Device created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/ScannerDevice' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /devices/{device}:
+    get:
+      tags: [Devices]
+      summary: View scanner device details (`owner`, `admin`, `event_manager`, `checkin_staff`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: device
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Device details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/ScannerDevice' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+    put:
+      tags: [Devices]
+      summary: Update scanner device (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: device
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateScannerDeviceRequest' }
+      responses:
+        '200':
+          description: Device updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/ScannerDevice' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Devices]
+      summary: Partially update scanner device (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: device
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateScannerDeviceRequest' }
+      responses:
+        '200':
+          description: Device updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message, data]
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+                  data: { $ref: '#/components/schemas/ScannerDevice' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Devices]
+      summary: Delete scanner device (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: device
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Device deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessMessageResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /events/{event}/stats:
+    get:
+      tags: [Analytics]
+      summary: Get event attendance and capacity statistics (`owner`, `admin`, `event_manager`)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: event
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Event statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/EventStats' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+  /audit-logs:
+    get:
+      tags: [AuditLogs]
+      summary: List organization audit logs (`owner`, `admin` only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - $ref: '#/components/parameters/PageParam'
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: target_type
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Paginated audit logs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditLog' }
+                  links: { $ref: '#/components/schemas/PaginationLinks' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthenticatedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }

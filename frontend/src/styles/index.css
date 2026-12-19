@@ -1,0 +1,48 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { -webkit-tap-highlight-color: transparent; }
+  body { @apply bg-canvas font-sans text-ink antialiased; }
+  h1, h2, h3, h4 { @apply font-display tracking-tight; }
+  :focus-visible { @apply outline-none ring-2 ring-brand-500 ring-offset-2 ring-offset-canvas; }
+  ::selection { background: #C7CCFF; }
+}
+
+@layer components {
+  .card { @apply rounded-2xl border border-line bg-white shadow-card; }
+  .field {
+    @apply w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-sm text-ink placeholder:text-muted/70
+           transition focus:border-brand-500 focus:outline-none focus:ring-4 focus:ring-brand-500/10;
+  }
+  .safe-bottom { padding-bottom: env(safe-area-inset-bottom, 0px); }
+}
+
+@layer utilities {
+  .catalog-page-grid {
+    background-image:
+      linear-gradient(to right, rgb(255 255 255 / 12%) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(255 255 255 / 12%) 1px, transparent 1px);
+    background-size: 54px 54px;
+  }
+}
+
+/* Signature visuelle : le pass d'accès (billet à encoches + perforation) */
+.pass {
+  --x: 70%;
+  --r: 11px;
+  background: #fff;
+  border-radius: 20px;
+  -webkit-mask:
+    radial-gradient(circle var(--r) at var(--x) 0, #0000 98%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle var(--r) at var(--x) 100%, #0000 98%, #000) bottom / 100% 51% no-repeat;
+          mask:
+    radial-gradient(circle var(--r) at var(--x) 0, #0000 98%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle var(--r) at var(--x) 100%, #0000 98%, #000) bottom / 100% 51% no-repeat;
+}
+.pass-perf { border-left: 2px dashed #D9DCEC; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
